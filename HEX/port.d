@@ -1,0 +1,12 @@
+..\hex\port.o: ../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F/port.c
+..\hex\port.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h
+..\hex\port.o: D:\keil\ARM\ARMCC\Bin\..\include\stddef.h
+..\hex\port.o: D:\keil\ARM\ARMCC\Bin\..\include\stdint.h
+..\hex\port.o: ../Inc/FreeRTOSConfig.h
+..\hex\port.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/projdefs.h
+..\hex\port.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/portable.h
+..\hex\port.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/deprecated_definitions.h
+..\hex\port.o: ../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F/portmacro.h
+..\hex\port.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/mpu_wrappers.h
+..\hex\port.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/task.h
+..\hex\port.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/list.h

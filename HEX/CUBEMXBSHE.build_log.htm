@@ -1,0 +1,79 @@
+<html>
+<body>
+<pre>
+<h1>�Vision Build Log</h1>
+<h2>Tool Versions:</h2>
+IDE-Version: ��Vision V5.14.0.0
+Copyright (C) 2015 ARM Ltd and ARM Germany GmbH. All rights reserved.
+License Information: A A, A, LIC=LSNXV-PD7J9-GKYBG-VZATM-PX1R0-1NUNX
+ 
+Tool Versions:
+Toolchain:       MDK-ARM Plus  Version: 5.14.0.0
+Toolchain Path:  D:\keil\ARM\ARMCC\Bin
+C Compiler:      Armcc.exe V5.05 update 1 (build 106)
+Assembler:       Armasm.exe V5.05 update 1 (build 106)
+Linker/Locator:  ArmLink.exe V5.05 update 1 (build 106)
+Library Manager: ArmAr.exe V5.05 update 1 (build 106)
+Hex Converter:   FromElf.exe V5.05 update 1 (build 106)
+CPU DLL:         SARMCM3.DLL V5.14.0.0
+Dialog DLL:      DCM.DLL V1.13.1.0
+Target DLL:      CMSIS_AGDI.dll V1.21.0.0
+Dialog DLL:      TCM.DLL V1.14.4.0
+ 
+<h2>Project:</h2>
+D:\desktop\CUBEMXBSHE1\MDK-ARM\CUBEMXBSHE.uvprojx
+Project File Date:  02/06/2026
+
+<h2>Output:</h2>
+Build target 'CUBEMXBSHE'
+compiling freertos.c...
+../Src/freertos.c(646): warning:  #177-D: variable "last_nmea_print" was declared but never referenced
+    uint32_t last_nmea_print = 0;
+../Src/freertos.c(647): warning:  #177-D: variable "last_nmea_count" was declared but never referenced
+    uint32_t last_nmea_count = 0;
+../Src/freertos.c(650): warning:  #550-D: variable "fix_confirm_count" was set but never used
+    uint8_t fix_confirm_count = 0;
+../Src/freertos.c(1396): warning:  #870-D: invalid multibyte character sequence
+      sprintf(debug_msg, "[Task_WIFI] 初始数据�? Head=0x%02X, Tail=0x%02X, Type=0x%02X, Checksum=0x%02X\r\n", 
+../Src/freertos.c(1425): warning:  #870-D: invalid multibyte character sequence
+          sprintf(tx_sensor_msg, "[DEBUG] 传感器数�? 温度=%d, 湿度=%d, 光照=%d\r\n", 
+../Src/freertos.c(1462): warning:  #870-D: invalid multibyte character sequence
+            sprintf(rx_debug_msg, "[DEBUG] 接收ESP32数据�? Head=0x%02X, Tail=0x%02X, Type=0x%02X, ACK=%d, Checksum=0x%02X\r\n", 
+../Src/freertos.c(1586): warning:  #870-D: invalid multibyte character sequence
+          sprintf(debug_msg, "  传感器数�? 温度=%d°C, 湿度=%d%%, 光照=%d\r\n", 
+../Src/freertos.c(1590): warning:  #870-D: invalid multibyte character sequence
+          sprintf(debug_msg, "  传感器标�? 0x%02X, GPS: %.4f, %.4f\r\n", 
+../Src/freertos.c(2835): warning:  #177-D: function "RecoverTimeFromCSV" was declared but never referenced
+  static uint8_t RecoverTimeFromCSV(const char *path, TimeInfo_t *time_info)
+../Src/freertos.c(1699): warning:  #177-D: function "Config_SavePoweroffTime" was declared but never referenced
+  static void Config_SavePoweroffTime(void)
+../Src/freertos.c(1722): warning:  #177-D: function "Config_SaveErrorCode" was declared but never referenced
+  static void Config_SaveErrorCode(uint8_t error_code)
+../Src/freertos.c(1728): warning:  #177-D: function "Config_SaveWorkState" was declared but never referenced
+  static void Config_SaveWorkState(uint8_t state)
+../Src/freertos.c: 12 warnings, 0 errors
+linking...
+Program Size: Code=82758 RO-data=2678 RW-data=540 ZI-data=57332  
+FromELF: creating hex file...
+"..\HEX\CUBEMXBSHE.axf" - 0 Error(s), 12 Warning(s).
+
+<h2>Software Packages used:</h2>
+
+Package Vendor: ARM
+                http://www.keil.com/pack/ARM.CMSIS.4.2.0.pack
+                ARM::CMSIS:CORE:3.40.0
+                CMSIS (Cortex Microcontroller Software Interface Standard)
+   * Component: CORE Version: 3.40.0
+
+<h2>Collection of Component include folders:</h2>
+  D:\desktop\CUBEMXBSHE1\MDK-ARM\RTE
+  D:\keil\ARM\PACK\ARM\CMSIS\4.2.0\CMSIS\Include
+  D:\keil\ARM\PACK\Keil\STM32F4xx_DFP\2.14.0
+
+<h2>Collection of Component Files used:</h2>
+
+   * Component: ARM::CMSIS:CORE:3.40.0
+      Source file:   CMSIS\UserCodeTemplates\ARM\ITM_Retarget.c
+</pre>
+</body>
+</html>

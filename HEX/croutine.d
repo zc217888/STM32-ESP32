@@ -1,0 +1,14 @@
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/croutine.c
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h
+..\hex\croutine.o: D:\keil\ARM\ARMCC\Bin\..\include\stddef.h
+..\hex\croutine.o: D:\keil\ARM\ARMCC\Bin\..\include\stdint.h
+..\hex\croutine.o: ../Inc/FreeRTOSConfig.h
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/projdefs.h
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/portable.h
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/deprecated_definitions.h
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F/portmacro.h
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/mpu_wrappers.h
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/task.h
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/list.h
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/croutine.h
+..\hex\croutine.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/list.h

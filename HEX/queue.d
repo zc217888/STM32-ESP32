@@ -1,0 +1,15 @@
+..\hex\queue.o: ../Middlewares/Third_Party/FreeRTOS/Source/queue.c
+..\hex\queue.o: D:\keil\ARM\ARMCC\Bin\..\include\stdlib.h
+..\hex\queue.o: D:\keil\ARM\ARMCC\Bin\..\include\string.h
+..\hex\queue.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h
+..\hex\queue.o: D:\keil\ARM\ARMCC\Bin\..\include\stddef.h
+..\hex\queue.o: D:\keil\ARM\ARMCC\Bin\..\include\stdint.h
+..\hex\queue.o: ../Inc/FreeRTOSConfig.h
+..\hex\queue.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/projdefs.h
+..\hex\queue.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/portable.h
+..\hex\queue.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/deprecated_definitions.h
+..\hex\queue.o: ../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F/portmacro.h
+..\hex\queue.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/mpu_wrappers.h
+..\hex\queue.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/task.h
+..\hex\queue.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/list.h
+..\hex\queue.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/queue.h

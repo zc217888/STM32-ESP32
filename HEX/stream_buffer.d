@@ -1,0 +1,14 @@
+..\hex\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/stream_buffer.c
+..\hex\stream_buffer.o: D:\keil\ARM\ARMCC\Bin\..\include\stdint.h
+..\hex\stream_buffer.o: D:\keil\ARM\ARMCC\Bin\..\include\string.h
+..\hex\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h
+..\hex\stream_buffer.o: D:\keil\ARM\ARMCC\Bin\..\include\stddef.h
+..\hex\stream_buffer.o: ../Inc/FreeRTOSConfig.h
+..\hex\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/projdefs.h
+..\hex\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/portable.h
+..\hex\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/deprecated_definitions.h
+..\hex\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F/portmacro.h
+..\hex\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/mpu_wrappers.h
+..\hex\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/task.h
+..\hex\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/list.h
+..\hex\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/stream_buffer.h

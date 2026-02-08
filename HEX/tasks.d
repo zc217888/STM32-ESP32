@@ -1,0 +1,16 @@
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/tasks.c
+..\hex\tasks.o: D:\keil\ARM\ARMCC\Bin\..\include\stdlib.h
+..\hex\tasks.o: D:\keil\ARM\ARMCC\Bin\..\include\string.h
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h
+..\hex\tasks.o: D:\keil\ARM\ARMCC\Bin\..\include\stddef.h
+..\hex\tasks.o: D:\keil\ARM\ARMCC\Bin\..\include\stdint.h
+..\hex\tasks.o: ../Inc/FreeRTOSConfig.h
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/projdefs.h
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/portable.h
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/deprecated_definitions.h
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F/portmacro.h
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/mpu_wrappers.h
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/task.h
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/list.h
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/timers.h
+..\hex\tasks.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/stack_macros.h
