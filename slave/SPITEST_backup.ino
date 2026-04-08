@@ -21,8 +21,8 @@ const char* password = "YOUR_WIFI_PASSWORD";
 // BEMFA MQTT Configuration
 const char* mqtt_server = "YOUR_MQTT_SERVER";
 const int mqtt_port = 9501;
-const char* mqtt_uid = "YOUR_MQTT_UID"; 
-const char* mqtt_topic = "YOUR_MQTT_TOPIC"; 
+const char* mqtt_uid = "YOUR_MQTT_UID";
+const char* mqtt_topic = "YOUR_MQTT_TOPIC";
 
 // 阿里云 OSS 配置 (替换了原有的 GitHub 配置)
 const char* oss_endpoint = "oss-cn-shanghai.aliyuncs.com";

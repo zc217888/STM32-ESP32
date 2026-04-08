@@ -15,14 +15,14 @@
 /* ================= User Configuration Area ================= */
 //const char* ssid = "CMCC-C6EA";
 //const char* password = "335473HB";
-const char* ssid = "ESP32";
-const char* password = "12345678";
+const char* ssid = "YOUR_WIFI_SSID";
+const char* password = "YOUR_WIFI_PASSWORD";
 
 // BEMFA MQTT Configuration
-const char* mqtt_server = "bemfa.com";
+const char* mqtt_server = "YOUR_MQTT_SERVER";
 const int mqtt_port = 9501;
-const char* mqtt_uid = "f9abbcca015846d69bc392a6c3187216"; 
-const char* mqtt_topic = "sensor01"; 
+const char* mqtt_uid = "YOUR_MQTT_UID";
+const char* mqtt_topic = "YOUR_MQTT_TOPIC";
 
 // 阿里云 OSS 配置 (替换了原有的 GitHub 配置)
 const char* oss_endpoint = "oss-cn-shanghai.aliyuncs.com";

@@ -1,0 +1,48 @@
+# Build output
+HEX/*.o
+HEX/*.crf
+HEX/*.d
+HEX/*.bin
+HEX/*.hex
+HEX/*.axf
+HEX/*.map
+HEX/*.sct
+HEX/*.lst
+HEX/*.htm
+HEX/*.build_log.htm
+HEX/*.lnp
+HEX/*.dep
+HEX/*.scvd
+HEX/ExtDll.iex
+
+# Keil project files (regenerate on project open)
+*.uvguix.*
+*.uvoptx
+*.uvprojx
+*.uvoptx_backup
+*.uvguix_backup
+MDK-ARM/*.BAT
+MDK-ARM/EventRecorderStub.scvd
+
+# CubeMX generated files (auto-generated)
+.mxproject
+CUBEMXBSHE.ioc
+
+# RTE files
+MDK-ARM/RTE/
+
+# IDE
+.vscode/
+.trae/
+.codebuddy/
+.kiro/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Arduino temp files
+slave/*.backup.*
