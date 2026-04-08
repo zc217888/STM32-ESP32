@@ -19,6 +19,9 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "usart.h"
+#include <stdio.h>
+#include <string.h>
+#include "atgm336h.h"
 
 /* USER CODE BEGIN 0 */
 
@@ -27,6 +30,12 @@
 UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart3;
 UART_HandleTypeDef huart6;
+DMA_HandleTypeDef hdma_usart6_rx;
+
+/* USART6 中断接收缓冲区 */
+uint8_t usart6_rx_byte;
+uint8_t usart6_rx_buffer[256];
+volatile uint16_t usart6_rx_index = 0;
 
 /* USART1 init function */
 
@@ -99,7 +108,7 @@ void MX_USART6_UART_Init(void)
 
   /* USER CODE END USART6_Init 1 */
   huart6.Instance = USART6;
-  huart6.Init.BaudRate = 115200;
+  huart6.Init.BaudRate = 921600;
   huart6.Init.WordLength = UART_WORDLENGTH_8B;
   huart6.Init.StopBits = UART_STOPBITS_1;
   huart6.Init.Parity = UART_PARITY_NONE;
@@ -111,7 +120,17 @@ void MX_USART6_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART6_Init 2 */
-
+  // 使用 HAL 库自动计算的 BRR 值
+  // HAL_UART_Init() 已经设置了正确的 BRR
+  
+  // 启动中断接收
+  HAL_UART_Receive_IT(&huart6, &usart6_rx_byte, 1);
+  
+  // 打印实际波特率
+  char msg[100];
+  sprintf(msg, "[STM32] USART6 init: BaudRate=%ld, BRR=0x%04X\r\n", 
+          huart6.Init.BaudRate, (unsigned int)huart6.Instance->BRR);
+  HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
   /* USER CODE END USART6_Init 2 */
 
 }
@@ -194,13 +213,10 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     GPIO_InitStruct.Alternate = GPIO_AF8_USART6;
     HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-    /* USART6 interrupt Init */
+    /* USART6 interrupt Init (使用中断而非DMA) */
     HAL_NVIC_SetPriority(USART6_IRQn, 5, 0);
     HAL_NVIC_EnableIRQ(USART6_IRQn);
   /* USER CODE BEGIN USART6_MspInit 1 */
-    /* USART6 interrupt Init */
-    HAL_NVIC_SetPriority(USART6_IRQn, 0, 0);
-    HAL_NVIC_EnableIRQ(USART6_IRQn);
   /* USER CODE END USART6_MspInit 1 */
   }
 }
@@ -262,6 +278,9 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
     */
     HAL_GPIO_DeInit(GPIOC, GPIO_PIN_6|GPIO_PIN_7);
 
+    /* USART6 DMA DeInit */
+    HAL_DMA_DeInit(uartHandle->hdmarx);
+
     /* USART6 interrupt Deinit */
     HAL_NVIC_DisableIRQ(USART6_IRQn);
   /* USER CODE BEGIN USART6_MspDeInit 1 */
@@ -271,5 +290,48 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
 }
 
 /* USER CODE BEGIN 1 */
+
+// 外部变量声明（来自 main.c）
+extern uint8_t uart1_rx_byte;
+extern char uart1_cmd_buf[];
+extern volatile uint8_t uart1_cmd_len;
+extern volatile uint32_t uart1_last_rx_tick;
+
+// USART6 中断接收回调函数
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  // 处理 USART1 的中断（命令控制）
+  if (huart->Instance == USART1) {
+    uart1_last_rx_tick = HAL_GetTick();
+    
+    // 忽略回车换行符和空格，只累积有效字符
+    if (uart1_rx_byte != '\r' && uart1_rx_byte != '\n' && uart1_rx_byte != ' ')
+    {
+      if (uart1_cmd_len < 63)  // 留一个位置给'\0'
+      {
+        uart1_cmd_buf[uart1_cmd_len++] = (char)uart1_rx_byte;
+      }
+    }
+    
+    // 继续接收下一个字节
+    HAL_UART_Receive_IT(&huart1, &uart1_rx_byte, 1);
+  }
+  // 处理 GPS 串口的中断（USART3）
+  else if (huart->Instance == USART3) {
+    // 调用 GPS 驱动的接收处理
+    ATGM336H_UART_RxCpltCallback(huart);
+  }
+  // 处理 USART6 的中断（与 ESP32 通信）
+  else if (huart->Instance == USART6) {
+    // 保存接收到的字节 - 快速处理，不打印调试信息
+    usart6_rx_buffer[usart6_rx_index++] = usart6_rx_byte;
+    if (usart6_rx_index >= 256) {
+      usart6_rx_index = 0;  // 循环缓冲区
+    }
+    
+    // 继续接收下一个字节
+    HAL_UART_Receive_IT(&huart6, &usart6_rx_byte, 1);
+  }
+}
 
 /* USER CODE END 1 */

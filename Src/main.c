@@ -34,6 +34,12 @@
 #include <stdio.h>
 #include <string.h>
 #include "atgm336h.h"
+#include "uart_comm.h"
+#include "w25qxx.h"
+
+// 函数声明
+
+void ProcessUART1Command(void);
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -54,12 +60,20 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-// USART6 接收缓冲区和状态机
-uint8_t usart6_rx_buffer[3];
-uint8_t usart6_rx_index = 0;
+// USART6 接收缓冲区和状态机（现在在 usart.c 中定义）
+extern uint8_t usart6_rx_buffer[];
+extern uint8_t usart6_rx_index;
 uint8_t temp = 0, humi = 0; // 全局温湿度变量
 int32_t adc_value = 0;     // 全局ADC值
 uint8_t flag_send_data = 0; // 发送数据标志位
+
+// USART1 命令接收相关变量
+uint8_t uart1_rx_byte = 0;
+char uart1_cmd_buf[64];
+volatile uint8_t uart1_cmd_len = 0;
+volatile uint32_t uart1_last_rx_tick = 0;
+#define UART1_CMD_TIMEOUT_MS 1000 // 命令超时时间
+volatile uint8_t ota_update_flag = 0; // OTA更新标志位
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -123,6 +137,21 @@ int main(void)
 
   sprintf(msg, "Serial Test OK!\r\n");
   HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  
+  // 初始化外部Flash
+  W25QXX_Init();
+  sprintf(msg, "External Flash Initialized!\r\n");
+  HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  
+  // 初始化UART通信
+  UART_Comm_Init();
+  sprintf(msg, "UART Communication Initialized!\r\n");
+  HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  
+  // 启动 USART1 中断接收
+  HAL_UART_Receive_IT(&huart1, &uart1_rx_byte, 1);
+  sprintf(msg, "USART1 Command Receiver Started\r\n");
+  HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -139,6 +168,19 @@ int main(void)
   while (1)
   {
     /* 任务调度已接管，不应运行到此处 */
+    // 定期检查 UART1 命令
+    ProcessUART1Command();
+    
+    // 检查 OTA 更新标志位
+    if (ota_update_flag)
+    {
+      // 这里将在后续任务中实现 OTA 更新逻辑
+      // 暂时只是清除标志位
+      ota_update_flag = 0;
+    }
+    
+    // 短暂延迟，避免占用过多 CPU 时间
+    HAL_Delay(10);
   }
     /* USER CODE END WHILE */
 
@@ -239,56 +281,54 @@ void SendSensorData(void)
 	HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
 }
 
-// 这是 HAL 库的标准回调，所有串口中断都会进这里
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+// 处理接收到的命令
+void ProcessUART1Command(void)
 {
-	// 处理 USART1 的中断（命令控制）
-	if (huart->Instance == USART1) {
-		// 外部变量声明
-		extern uint8_t uart1_rx_byte;
-		extern char uart1_cmd_buf[64];
-		extern volatile uint8_t uart1_cmd_len;
-		extern volatile uint32_t uart1_last_rx_tick;
+	// 检查是否有命令接收超时
+	if (HAL_GetTick() - uart1_last_rx_tick > UART1_CMD_TIMEOUT_MS && uart1_cmd_len > 0)
+	{
+		// 命令接收完成，添加结束符
+		uart1_cmd_buf[uart1_cmd_len] = '\0';
 		
-		uart1_last_rx_tick = HAL_GetTick();
+		char msg[100];
+		sprintf(msg, "Received command: %s\r\n", uart1_cmd_buf);
+		HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
 		
-		// 忽略回车换行符和空格，只累积有效字符
-		if (uart1_rx_byte != '\r' && uart1_rx_byte != '\n' && uart1_rx_byte != ' ')
+		// 检查是否是 OTA 命令或 bin 命令
+		if (strcmp(uart1_cmd_buf, "OTA") == 0 || strcmp(uart1_cmd_buf, "bin") == 0)
 		{
-			if (uart1_cmd_len < 63)  // 留一个位置给'\0'
+			sprintf(msg, "%s command received! Starting OTA update...\r\n", uart1_cmd_buf);
+			HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+			
+			// 发送 OTA 请求到 ESP32
+			HAL_StatusTypeDef ota_status = UART_Comm_SendOTA_Request();
+			if (ota_status == HAL_OK)
 			{
-				uart1_cmd_buf[uart1_cmd_len++] = (char)uart1_rx_byte;
+				sprintf(msg, "OTA request sent successfully!\r\n");
+				HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+				
+				// 设置 OTA 更新标志位
+				ota_update_flag = 1;
+			}
+			else
+			{
+				sprintf(msg, "Failed to send OTA request!\r\n");
+				HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
 			}
 		}
-		
-		// 继续接收下一个字节
-		HAL_UART_Receive_IT(&huart1, &uart1_rx_byte, 1);
-	}
-	// 处理 GPS 串口的中断（USART3）
-	else if (huart->Instance == USART3) {
-		// 调用 GPS 驱动的接收处理
-		ATGM336H_UART_RxCpltCallback(huart);
-	}
-	// 处理 USART6 的中断（与 ESP32 通信）
-	else if (huart->Instance == USART6) {
-		// 接收数据并更新索引
-		usart6_rx_index++;
-		
-		// 检查是否接收到完整的命令（B0 01 ED）
-		if (usart6_rx_index >= 3) {
-			if (usart6_rx_buffer[0] == 0xB0 && usart6_rx_buffer[1] == 0x01 && usart6_rx_buffer[2] == 0xED) {
-				// 接收到正确的命令，设置标志位，在主循环中处理
-				flag_send_data = 1;
-			}
-			// 重置接收索引，准备下一次接收
-			usart6_rx_index = 0;
+		else
+		{
+			sprintf(msg, "Unknown command: %s\r\n", uart1_cmd_buf);
+			HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
 		}
 		
-	// 继续接收下一个字节
-		HAL_UART_Receive_IT(&huart6, &usart6_rx_buffer[usart6_rx_index], 1);
+		// 重置命令缓冲区
+		uart1_cmd_len = 0;
+		memset(uart1_cmd_buf, 0, sizeof(uart1_cmd_buf));
 	}
-	// 其他串口的中断由 HAL 库默认处理
 }
+
+// HAL_UART_RxCpltCallback 现在在 usart.c 中定义
 /* USER CODE END 4 */
 
 /**

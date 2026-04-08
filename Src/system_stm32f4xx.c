@@ -46,6 +46,7 @@
 
 
 #include "stm32f4xx.h"
+#define VECT_TAB_OFFSET  0xC000  /* ??? = 0x0800C000 - 0x08000000 */
 
 #if !defined  (HSE_VALUE) 
   #define HSE_VALUE    ((uint32_t)25000000) /*!< Default value of the External oscillator in Hz */

@@ -1,4 +1,4 @@
---cpu Cortex-M4.fp
+--cpu=Cortex-M4.fp
 "..\hex\startup_stm32f407xx.o"
 "..\hex\dht11.o"
 "..\hex\atgm336h.o"
@@ -9,6 +9,7 @@
 "..\hex\w25qxx.o"
 "..\hex\sys.o"
 "..\hex\delay.o"
+"..\hex\uart_comm.o"
 "..\hex\main.o"
 "..\hex\gpio.o"
 "..\hex\freertos.o"
@@ -76,6 +77,6 @@
 "..\hex\ff_gen_drv.o"
 "..\hex\syscall.o"
 --strict --scatter "..\HEX\CUBEMXBSHE.sct"
---summary_stderr --info summarysizes --map --xref --callgraph --symbols
+--summary_stderr --info summarysizes --map --load_addr_map_info --xref --callgraph --symbols
 --info sizes --info totals --info unused --info veneers
 --list "CUBEMXBSHE.map" -o ..\HEX\CUBEMXBSHE.axf

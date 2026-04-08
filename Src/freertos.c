@@ -29,6 +29,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <stdbool.h>
 
 #include "gpio.h"
 #include "usart.h"
@@ -38,10 +39,21 @@
 #include "adxl345.h"
 #include "ldr.h"
 #include "fatfs.h"
+#include "uart_comm.h"
+
+/* 外部声明 USART6 DMA 句柄 */
+extern DMA_HandleTypeDef hdma_usart6_rx;
+
+/* 外部声明 UART DMA 缓冲区 */
+extern uint8_t g_uart_dma_buffer[];
+
+/* UART DMA 缓冲区大小 */
+#define UART_DMA_BUFFER_SIZE 4096
 #include "rtc.h"
 #include "spi.h"
 #include "24cxx.h"
-#include "protocol.h"
+#include "uart_comm.h"
+#include "delay.h"
 
 
 /* USER CODE END Includes */
@@ -153,10 +165,28 @@ osMessageQueueId_t csvDataQueueHandle;
 osEventFlagsId_t oledEventHandle;
 
 /* 串口命令解析缓存 (USART1) */
-uint8_t uart1_rx_byte = 0;
-volatile uint8_t uart1_cmd_len = 0;
-volatile uint32_t uart1_last_rx_tick = 0;
-char uart1_cmd_buf[64] = {0};
+extern uint8_t uart1_rx_byte;
+extern volatile uint8_t uart1_cmd_len;
+extern volatile uint32_t uart1_last_rx_tick;
+extern char uart1_cmd_buf[64];
+
+/* 全局FatFS初始化状态 */
+volatile uint8_t fs_initialized = 0;
+
+/* OTA传输状态标志 */
+volatile uint8_t ota_in_progress = 0;
+
+/* OTA握手包待处理缓冲区 (在 uart_comm.c 中定义) */
+extern OTA_Handshake_t g_pending_ota_handshake;
+
+/* 外部声明：文件传输上下文 */
+extern FileTransferContext_t g_file_transfer_ctx;
+
+/* 外部声明：UART通信 */
+extern HAL_StatusTypeDef UART_Comm_SendFileAck(uint32_t packet_index, uint8_t status);
+
+/* 外部声明：文件句柄和上下文 */
+extern FIL g_file_handle;
 
 /* 全局配置 (EEPROM/文件同步) */
 SystemConfig_t g_config = {0};
@@ -238,7 +268,7 @@ const osMutexAttr_t myMutextransmit_attributes = {
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
-static void ProcessCommand(char *cmd_buf);
+void ProcessCommand(char *cmd_buf);
 static void LogQueuePutOrDropOldest(const SensorLogData_t *data, const char *tag);
 static uint8_t RTC_WeekdayFromDate(uint16_t year, uint8_t month, uint8_t day);
 static uint32_t RecoverLastLogIndex(const char *path);
@@ -365,12 +395,55 @@ void StartDefaultTask(void *argument)
   // 更新运行计数
   Config_UpdateRunCount();
   
-  // 若RTC掉电（备份寄存器无效），用EEPROM中的时间恢复
-  if (HAL_RTCEx_BKUPRead(&hrtc, RTC_BKP_DR1) != 0x32F2U)
+  // 读取备份寄存器值
+  uint32_t bkp_value = HAL_RTCEx_BKUPRead(&hrtc, RTC_BKP_DR1);
+  char msg[100];
+  sprintf(msg, "[Config] RTC backup register value: 0x%08X\r\n", bkp_value);
+  HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  
+  // 显示EEPROM中保存的时间
+  sprintf(msg, "[Config] EEPROM time: %04u-%02u-%02u %02u:%02u:%02u\r\n",
+          g_config.last_poweroff_time.year, g_config.last_poweroff_time.month, g_config.last_poweroff_time.day,
+          g_config.last_poweroff_time.hour, g_config.last_poweroff_time.minute, g_config.last_poweroff_time.second);
+  HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+
+  // 读取当前RTC时间，验证RTC是否正常工作
+  RTC_TimeTypeDef current_time = {0};
+  RTC_DateTypeDef current_date = {0};
+  if (HAL_RTC_GetTime(&hrtc, &current_time, RTC_FORMAT_BIN) == HAL_OK &&
+      HAL_RTC_GetDate(&hrtc, &current_date, RTC_FORMAT_BIN) == HAL_OK)
   {
+    sprintf(msg, "[Config] Current RTC time: %04u-%02u-%02u %02u:%02u:%02u\r\n",
+            2000 + current_date.Year, current_date.Month, current_date.Date,
+            current_time.Hours, current_time.Minutes, current_time.Seconds);
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  }
+  else
+  {
+    sprintf(msg, "[Config] Failed to read current RTC time\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  }
+
+  // 检查RTC时间是否合理，即使备份寄存器有效
+  uint8_t need_restore_time = 0;
+  if (current_date.Year < 26 || // 2026年以前
+      (current_date.Year == 0 && current_date.Month == 1 && current_date.Date == 1)) // 2000-01-01
+  {
+    need_restore_time = 1;
+    sprintf(msg, "[Config] RTC time is invalid (too old), need to restore\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  }
+
+  // 若RTC掉电（备份寄存器无效）或时间不合理，用EEPROM中的时间恢复
+  if (bkp_value != 0x32F2U || need_restore_time)
+  {
+    sprintf(msg, "[Config] Restoring time from EEPROM\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
     RTC_TimeTypeDef sTime = {0};
     RTC_DateTypeDef sDate = {0};
 
+    // 检查EEPROM中的时间是否有效
     if (g_config.last_poweroff_time.year >= 2000 && g_config.last_poweroff_time.year <= 2099 &&
         g_config.last_poweroff_time.month >= 1 && g_config.last_poweroff_time.month <= 12 &&
         g_config.last_poweroff_time.day >= 1 && g_config.last_poweroff_time.day <= 31 &&
@@ -394,20 +467,84 @@ void StartDefaultTask(void *argument)
           HAL_RTC_SetDate(&hrtc, &sDate, RTC_FORMAT_BIN) == HAL_OK)
       {
         HAL_RTCEx_BKUPWrite(&hrtc, RTC_BKP_DR1, 0x32F2U);
-        char msg[100];
         sprintf(msg, "[Config] RTC restored from EEPROM: %04u-%02u-%02u %02u:%02u:%02u\r\n",
                 g_config.last_poweroff_time.year, g_config.last_poweroff_time.month, g_config.last_poweroff_time.day,
                 g_config.last_poweroff_time.hour, g_config.last_poweroff_time.minute, g_config.last_poweroff_time.second);
         HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
       }
+      else
+      {
+        sprintf(msg, "[Config] Failed to set RTC time from EEPROM\r\n");
+        HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      }
     }
+    else
+    {
+      sprintf(msg, "[Config] EEPROM time is invalid, initializing with default time\r\n");
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      
+      // 使用默认时间
+      sTime.Hours = 12;
+      sTime.Minutes = 0;
+      sTime.Seconds = 0;
+      sTime.DayLightSaving = RTC_DAYLIGHTSAVING_NONE;
+      sTime.StoreOperation = RTC_STOREOPERATION_RESET;
+
+      sDate.Year = 26; // 2026
+      sDate.Month = 2;
+      sDate.Date = 22;
+      sDate.WeekDay = RTC_WeekdayFromDate(2026, 2, 22);
+
+      if (HAL_RTC_SetTime(&hrtc, &sTime, RTC_FORMAT_BIN) == HAL_OK &&
+          HAL_RTC_SetDate(&hrtc, &sDate, RTC_FORMAT_BIN) == HAL_OK)
+      {
+        HAL_RTCEx_BKUPWrite(&hrtc, RTC_BKP_DR1, 0x32F2U);
+        sprintf(msg, "[Config] RTC initialized with default time: 2026-02-22 12:00:00\r\n");
+        HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+        
+        // 更新EEPROM中的时间
+        g_config.last_poweroff_time.year = 2026;
+        g_config.last_poweroff_time.month = 2;
+        g_config.last_poweroff_time.day = 22;
+        g_config.last_poweroff_time.hour = 12;
+        g_config.last_poweroff_time.minute = 0;
+        g_config.last_poweroff_time.second = 0;
+        Config_SavePoweroffTime();
+      }
+      else
+      {
+        sprintf(msg, "[Config] Failed to initialize RTC with default time\r\n");
+        HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      }
+    }
+  }
+  else
+  {
+    sprintf(msg, "[Config] RTC backup register valid and time is reasonable, RTC is running normally\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  }
+  
+  // 再次读取RTC时间，确认最终状态
+  RTC_TimeTypeDef final_time = {0};
+  RTC_DateTypeDef final_date = {0};
+  if (HAL_RTC_GetTime(&hrtc, &final_time, RTC_FORMAT_BIN) == HAL_OK &&
+      HAL_RTC_GetDate(&hrtc, &final_date, RTC_FORMAT_BIN) == HAL_OK)
+  {
+    sprintf(msg, "[Config] Final RTC time: %04u-%02u-%02u %02u:%02u:%02u\r\n",
+            2000 + final_date.Year, final_date.Month, final_date.Date,
+            final_time.Hours, final_time.Minutes, final_time.Seconds);
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  }
+  else
+  {
+    sprintf(msg, "[Config] Failed to read final RTC time\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
   }
 
   
   uint32_t key_count = 0;
   SensorData_t latest_data = {0};
-  GPS_Data_t last_gps = {0};
-  uint8_t gps_has_fix = 0;
+  uint32_t last_refresh_time = 0;
 
   // OLED 初始化
   OLED_Init();
@@ -430,7 +567,6 @@ void StartDefaultTask(void *argument)
     }
 
     // 2. 按键计数（下降沿触发）
-
     uint8_t key_now = HAL_GPIO_ReadPin(KEY0_GPIO_Port, KEY0_Pin);
     if (key_last_state == 1 && key_now == 0)
     {
@@ -441,63 +577,85 @@ void StartDefaultTask(void *argument)
     }
     key_last_state = key_now;
 
-    // 3. 等待传感器数据更新并刷新 OLED
-    uint32_t flags = osEventFlagsWait(oledEventHandle, OLED_EVENT_UPDATE, osFlagsWaitAny, 10);
-    if ((flags & OLED_EVENT_UPDATE) != 0U)
+    // 3. 每 1 秒刷新一次 OLED 显示
+    if (HAL_GetTick() - last_refresh_time >= 1000)
     {
-      // 取出最新数据（队列长度小，直接读一条即可）
-      if (osMessageQueueGet(sensorQueueHandle, &latest_data, NULL, 0) == osOK)
+      last_refresh_time = HAL_GetTick();
+      
+      // 取出最新传感器数据
+      osMessageQueueGet(sensorQueueHandle, &latest_data, NULL, 0);
+      
+      // 清屏后重绘，避免残影/字形异常
+      OLED_Clear();
+
+      // 读取当前时间
+      RTC_TimeTypeDef sTime = {0};
+      RTC_DateTypeDef sDate = {0};
+      char time_str[20];
+      char date_str[20];
+      
+      if (HAL_RTC_GetTime(&hrtc, &sTime, RTC_FORMAT_BIN) == HAL_OK &&
+          HAL_RTC_GetDate(&hrtc, &sDate, RTC_FORMAT_BIN) == HAL_OK)
       {
-        // 清屏后重绘，避免残影/字形异常
-        OLED_Clear();
+        sprintf(time_str, "%02u:%02u:%02u", sTime.Hours, sTime.Minutes, sTime.Seconds);
+        sprintf(date_str, "%04u-%02u-%02u", 2000 + sDate.Year, sDate.Month, sDate.Date);
+      }
+      else
+      {
+        sprintf(time_str, "--:--:--");
+        sprintf(date_str, "----/--/--");
+      }
 
-        // GPS 数据：有定位就更新缓存，无定位则显示上一次
-        if (g_gps_data.isValid)
-        {
-          last_gps = g_gps_data;
-          gps_has_fix = 1;
+      // 显示时间和日期
+      OLED_ShowString(0, 0, time_str);
+      OLED_ShowString(0, 16, date_str);
+
+      // 显示温度
+      OLED_ShowString(0, 32, "tmp");
+      char temp_str[6];
+      sprintf(temp_str, "%dC", latest_data.temp);
+      OLED_ShowString(4 * 8, 32, temp_str);
+
+      // 显示湿度
+      OLED_ShowString(8 * 8, 32, "humi");
+      char humi_str[6];
+      sprintf(humi_str, "%d%%", latest_data.humi);
+      OLED_ShowString(12 * 8, 32, humi_str);
+
+      // 显示光敏电阻状态
+      OLED_ShowString(0, 48, "ldr");
+      char ldr_str[4];
+      uint32_t ldr_state = (latest_data.adc != 0) ? 1U : 0U;
+      sprintf(ldr_str, "%lu", ldr_state);
+      OLED_ShowString(4 * 8, 48, ldr_str);
+
+      OLED_Refresh();
+    }
+
+    // 只显示接收到的数据（每 3 秒检查一次）
+    // 注意：这个调试代码会清空缓冲区，干扰OTA传输，注释掉
+    /*
+    static uint32_t last_rx_check = 0;
+    if (HAL_GetTick() - last_rx_check > 3000) {
+      last_rx_check = HAL_GetTick();
+      
+      extern volatile uint16_t usart6_rx_index;
+      extern uint8_t usart6_rx_buffer[];
+      
+      if (usart6_rx_index > 0) {
+        char msg[100];
+        sprintf(msg, "RX: ");
+        for (int i = 0; i < usart6_rx_index && i < 8; i++) {
+          sprintf(msg + strlen(msg), "%02X ", usart6_rx_buffer[i]);
         }
-
-        char gps_line1[20];
-        char gps_line2[20];
-        if (gps_has_fix)
-        {
-          sprintf(gps_line1, "gps %.5f", last_gps.latitude);
-          sprintf(gps_line2, "gps %.5f", last_gps.longitude);
-        }
-        else
-        {
-          sprintf(gps_line1, "gps ----");
-          sprintf(gps_line2, "gps ----");
-        }
-
-        // GPS 显示（上下两行）
-        OLED_ShowString(0, 0, gps_line1);
-        OLED_ShowString(0, 32, gps_line2);
-
-        // 显示温度
-        OLED_ShowString(0, 16, "temp");
-        char temp_str[6];
-        sprintf(temp_str, "%dC", latest_data.temp);
-        OLED_ShowString(4 * 8, 16, temp_str);
-
-        // 显示湿度（修正为 humi）
-        OLED_ShowString(8 * 8, 16, "humi");
-        char humi_str[6];
-        sprintf(humi_str, "%d%%", latest_data.humi);
-        OLED_ShowString(12 * 8, 16, humi_str);
-
-        // 显示光敏电阻（DO 状态 0/1）
-        OLED_ShowString(0, 48, "ldr");
-        char ldr_str[4];
-        uint32_t ldr_state = (latest_data.adc != 0) ? 1U : 0U;
-        sprintf(ldr_str, "%lu", ldr_state);
-        OLED_ShowString(4 * 8, 48, ldr_str);
-
-
-        OLED_Refresh();
+        strcat(msg, "\r\n");
+        HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+        
+        // 清除缓冲区
+        usart6_rx_index = 0;
       }
     }
+    */
 
     osDelay(10);
   }
@@ -643,7 +801,6 @@ void StartTask03(void *argument)
 {
   /* USER CODE BEGIN StartTask03 */
   uint32_t last_print = 0;
-  uint32_t last_nmea_print = 0;
   uint32_t last_nmea_count = 0;
   GPS_Data_t last_valid = {0};
   uint8_t has_fix = 0;
@@ -735,16 +892,7 @@ void StartTask03(void *argument)
 
     /*
     // 打印原始 NMEA 数据（每 1000ms）
-    if (HAL_GetTick() - last_nmea_print > 1000)
-    {
-      if (strlen(g_last_nmea_data) > 0)
-      {
-        char msg[200];
-        sprintf(msg, "GPS Raw: %s\r\n", g_last_nmea_data);
-        HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
-      }
-      last_nmea_print = HAL_GetTick();
-    }
+    // 已注释掉，因为不需要打印原始 NMEA 数据
     */
 
 #if GPS_DEBUG_PRINT_ALL_NMEA
@@ -948,7 +1096,6 @@ void StartTask06(void *argument)
 
   char msg[150];
   char line[200];
-  uint8_t fs_initialized = 0;
   uint32_t last_heartbeat = 0;
   uint32_t last_write_tick = 0;
   uint32_t write_count = 0;
@@ -1085,6 +1232,12 @@ void StartTask06(void *argument)
     HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
   }
   
+  // 上次的传感器数据，用于数据未刷新时
+  SensorLogData_t last_dht_data = {0};
+  SensorLogData_t last_ldr_data = {0};
+  SensorLogData_t last_adxl_data = {0};
+  SensorLogData_t last_gps_data = {0};
+
   /* Infinite loop */
   for(;;)
   {
@@ -1104,12 +1257,109 @@ void StartTask06(void *argument)
       continue;
     }
     
-    // 根据配置的采样间隔写日志
-    if (HAL_GetTick() - last_write_tick < g_config.sample_interval * 1000)
+    // 检查OTA传输是否正在进行
+    if (ota_in_progress) {
+      osDelay(50);
+      continue;
+    }
+    
+    // 检查是否有待处理的OTA握手包
+    if (g_pending_ota_handshake.ready) {
+      char msg[128];
+      
+      g_pending_ota_handshake.ready = 0;
+      ota_in_progress = 1;
+      
+      sprintf(msg, "[Storage] Processing OTA handshake: %s\r\n", g_pending_ota_handshake.handshake.file_name);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      
+      // 调试：打印文件名hex
+      sprintf(msg, "[Storage] Filename hex: ");
+      for(int i=0; i<20; i++) {
+        sprintf(msg+strlen(msg), "%02X ", g_pending_ota_handshake.handshake.file_name[i]);
+      }
+      strcat(msg, "\r\n");
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      
+      // 打印文件名长度和每个字符的ASCII值
+      int name_len = strlen(g_pending_ota_handshake.handshake.file_name);
+      sprintf(msg, "[Storage] Filename len=%d, chars: ", name_len);
+      for(int i=0; i<name_len && i<19; i++) {
+        sprintf(msg+strlen(msg), "%c(%02X) ", g_pending_ota_handshake.handshake.file_name[i], g_pending_ota_handshake.handshake.file_name[i]);
+      }
+      strcat(msg, "\r\n");
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      
+      // 创建OTA目录(如果不存在)
+      FRESULT fres = f_mkdir("0:/OTA");
+      sprintf(msg, "[Storage] f_mkdir result: %d\r\n", fres);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      
+      // 重新挂载FatFS，确保工作目录正确
+      extern char USERPath[4];
+      fres = f_mount(&USERFatFS, USERPath, 0);  // 卸载
+      fres = f_mount(&USERFatFS, USERPath, 1);   // 重新挂载
+      sprintf(msg, "[Storage] f_mount result: %d\r\n", fres);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      
+      if (fres != FR_OK && fres != FR_NO_PATH) {
+        sprintf(msg, "[Storage] OTA mkdir failed (FR=%d)\r\n", fres);
+        HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+        ota_in_progress = 0;
+      }
+      else {
+        // 打开文件
+        char file_path[100];
+        sprintf(file_path, "0:/OTA/%s", g_pending_ota_handshake.handshake.file_name);
+        
+        // 调试：打印完整路径
+        sprintf(msg, "[Storage] Opening: %s\r\n", file_path);
+        HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+        
+        fres = f_open(&g_file_handle, file_path, FA_CREATE_ALWAYS | FA_WRITE);
+        
+        if (fres != FR_OK) {
+          sprintf(msg, "[Storage] OTA file open failed (FR=%d)\r\n", fres);
+          HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+          ota_in_progress = 0;
+        }
+        else {
+          // 初始化传输上下文
+          g_file_transfer_ctx.state = FILE_TRANSFER_HANDSHAKE;
+          g_file_transfer_ctx.file_size = g_pending_ota_handshake.handshake.file_size;
+          g_file_transfer_ctx.packet_size = g_pending_ota_handshake.handshake.packet_size;
+          g_file_transfer_ctx.file_crc16 = g_pending_ota_handshake.handshake.crc16;
+          strncpy(g_file_transfer_ctx.file_name, g_pending_ota_handshake.handshake.file_name, sizeof(g_file_transfer_ctx.file_name) - 1);
+          g_file_transfer_ctx.file_name[sizeof(g_file_transfer_ctx.file_name) - 1] = '\0';
+          g_file_transfer_ctx.total_packets = (g_pending_ota_handshake.handshake.file_size + g_pending_ota_handshake.handshake.packet_size - 1) / g_pending_ota_handshake.handshake.packet_size;
+          g_file_transfer_ctx.current_packet = 0;
+          g_file_transfer_ctx.received_size = 0;
+          g_file_transfer_ctx.calculated_crc16 = 0xFFFF;
+          g_file_transfer_ctx.last_activity_time = HAL_GetTick();
+          
+          // 发送ACK（发送下一个期望的包索引）
+          UART_Comm_SendFileAck(1, 0);
+          
+          // 更新状态
+          g_file_transfer_ctx.state = FILE_TRANSFER_DATA_TRANSFER;
+          
+          sprintf(msg, "[Storage] OTA handshake done, ready for data\r\n");
+          HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+        }
+      }
+      
+      // 继续循环，不写入传感器数据
+      osDelay(10);
+      continue;
+    }
+    
+    // 每 10 秒存储一次数据
+    if (HAL_GetTick() - last_write_tick < 10000)
     {
       osDelay(50);
       continue;
     }
+    
     last_write_tick = HAL_GetTick();
 
     // 打开文件（追加模式）
@@ -1141,62 +1391,90 @@ void StartTask06(void *argument)
           snprintf(ts_buf, sizeof(ts_buf), "0000-00-00 00:00:00");
         }
 
-        // 读完队列剩余数据
+        // 读完队列剩余数据并更新上次数据缓存
         while (osMessageQueueGet(csvDataQueueHandle, &log_data, NULL, 0) == osOK)
         {
-          const char *temp_str = "#";
-          const char *humi_str = "#";
-          const char *ldr_str = "#";
-          const char *adxl_x_str = "#";
-          const char *adxl_y_str = "#";
-          const char *adxl_z_str = "#";
-          const char *gps_lat_str = "#";
-          const char *gps_lon_str = "#";
+          // 更新对应传感器的上次数据
+          switch (log_data.type)
+          {
+            case SENSOR_LOG_DHT:
+              last_dht_data = log_data;
+              break;
+            case SENSOR_LOG_LDR:
+              last_ldr_data = log_data;
+              break;
+            case SENSOR_LOG_ADXL:
+              last_adxl_data = log_data;
+              break;
+            case SENSOR_LOG_GPS:
+              last_gps_data = log_data;
+              break;
+          }
+          wrote_any = 1;
+        }
 
-          char temp_buf[8];
-          char humi_buf[8];
-          char ldr_buf[8];
-          char adxl_x_buf[16];
-          char adxl_y_buf[16];
-          char adxl_z_buf[16];
-          char gps_lat_buf[20];
-          char gps_lon_buf[20];
+        // 使用最新数据（队列数据或上次缓存）生成一行记录
+        log_index++;
+        
+        const char *temp_str = "#";
+        const char *humi_str = "#";
+        const char *ldr_str = "#";
+        const char *adxl_x_str = "#";
+        const char *adxl_y_str = "#";
+        const char *adxl_z_str = "#";
+        const char *gps_lat_str = "#";
+        const char *gps_lon_str = "#";
 
-          if (log_data.type == SENSOR_LOG_DHT)
-          {
-            snprintf(temp_buf, sizeof(temp_buf), "%u", log_data.temp);
-            snprintf(humi_buf, sizeof(humi_buf), "%u", log_data.humi);
-            temp_str = temp_buf;
-            humi_str = humi_buf;
-          }
-          else if (log_data.type == SENSOR_LOG_LDR)
-          {
-            snprintf(ldr_buf, sizeof(ldr_buf), "%u", (unsigned int)log_data.ldr_state);
-            ldr_str = ldr_buf;
-          }
-          else if (log_data.type == SENSOR_LOG_ADXL)
-          {
-            snprintf(adxl_x_buf, sizeof(adxl_x_buf), "%.3f", log_data.adxl_x);
-            snprintf(adxl_y_buf, sizeof(adxl_y_buf), "%.3f", log_data.adxl_y);
-            snprintf(adxl_z_buf, sizeof(adxl_z_buf), "%.3f", log_data.adxl_z);
-            adxl_x_str = adxl_x_buf;
-            adxl_y_str = adxl_y_buf;
-            adxl_z_str = adxl_z_buf;
-            snprintf(ldr_buf, sizeof(ldr_buf), "%u", (unsigned int)log_data.ldr_state);
-            ldr_str = ldr_buf;
-          }
-          else if (log_data.type == SENSOR_LOG_GPS)
-          {
-            snprintf(gps_lat_buf, sizeof(gps_lat_buf), "%.6f", log_data.gps_lat);
-            snprintf(gps_lon_buf, sizeof(gps_lon_buf), "%.6f", log_data.gps_lon);
-            gps_lat_str = gps_lat_buf;
-            gps_lon_str = gps_lon_buf;
-          }
+        char temp_buf[8];
+        char humi_buf[8];
+        char ldr_buf[8];
+        char adxl_x_buf[16];
+        char adxl_y_buf[16];
+        char adxl_z_buf[16];
+        char gps_lat_buf[20];
+        char gps_lon_buf[20];
 
-          log_index++;
-          snprintf(line, sizeof(line), "%lu,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
-                   (unsigned long)log_index,
-                   ts_buf,
+        // 使用上次缓存的数据
+        if (last_dht_data.temp != 0 || last_dht_data.humi != 0)
+        {
+          snprintf(temp_buf, sizeof(temp_buf), "%u", last_dht_data.temp);
+          snprintf(humi_buf, sizeof(humi_buf), "%u", last_dht_data.humi);
+          temp_str = temp_buf;
+          humi_str = humi_buf;
+        }
+        
+        if (last_ldr_data.ldr_state != 0)
+        {
+          snprintf(ldr_buf, sizeof(ldr_buf), "%u", (unsigned int)last_ldr_data.ldr_state);
+          ldr_str = ldr_buf;
+        }
+        else if (last_adxl_data.ldr_state != 0)
+        {
+          snprintf(ldr_buf, sizeof(ldr_buf), "%u", (unsigned int)last_adxl_data.ldr_state);
+          ldr_str = ldr_buf;
+        }
+        
+        if (last_adxl_data.adxl_x != 0 || last_adxl_data.adxl_y != 0 || last_adxl_data.adxl_z != 0)
+        {
+          snprintf(adxl_x_buf, sizeof(adxl_x_buf), "%.3f", last_adxl_data.adxl_x);
+          snprintf(adxl_y_buf, sizeof(adxl_y_buf), "%.3f", last_adxl_data.adxl_y);
+          snprintf(adxl_z_buf, sizeof(adxl_z_buf), "%.3f", last_adxl_data.adxl_z);
+          adxl_x_str = adxl_x_buf;
+          adxl_y_str = adxl_y_buf;
+          adxl_z_str = adxl_z_buf;
+        }
+        
+        if (last_gps_data.gps_valid)
+        {
+          snprintf(gps_lat_buf, sizeof(gps_lat_buf), "%.6f", last_gps_data.gps_lat);
+          snprintf(gps_lon_buf, sizeof(gps_lon_buf), "%.6f", last_gps_data.gps_lon);
+          gps_lat_str = gps_lat_buf;
+          gps_lon_str = gps_lon_buf;
+        }
+
+        snprintf(line, sizeof(line), "%lu,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
+                 (unsigned long)log_index,
+                 ts_buf,
                  temp_str,
                  humi_str,
                  ldr_str,
@@ -1206,16 +1484,6 @@ void StartTask06(void *argument)
                  gps_lat_str,
                  gps_lon_str);
         f_puts(line, &log_file);
-        wrote_any = 1;
-      }
-
-      // 若无数据则写占位
-      if (wrote_any == 0)
-      {
-        log_index++;
-        snprintf(line, sizeof(line), "%lu,#,#,#,#,#,#,#,#,#\n", (unsigned long)log_index);
-        f_puts(line, &log_file);
-      }
 
 
 
@@ -1257,6 +1525,8 @@ void StartTask07(void *argument)
   /* USER CODE BEGIN StartTask07 */
   uint32_t last_config_check = 0;
   uint32_t screen_state_change_time = 0;
+  uint32_t last_time_save = 0;
+  uint32_t last_time_sync = 0;
   uint8_t screen_state = 1;
   
   Config_LoadFromEEPROM();
@@ -1281,6 +1551,20 @@ void StartTask07(void *argument)
       last_config_check = HAL_GetTick();
       Config_LoadFromEEPROM();
       OLED_SetBrightness(g_config.screen_brightness);
+    }
+    
+    // 每 60 秒保存一次当前时间到 EEPROM
+    if (HAL_GetTick() - last_time_save >= 60000)
+    {
+      last_time_save = HAL_GetTick();
+      Config_SavePoweroffTime();
+    }
+    
+    // 每 30 秒请求 ESP32 同步网络时间
+    if (HAL_GetTick() - last_time_sync >= 30000)
+    {
+      last_time_sync = HAL_GetTick();
+      UART_Comm_SendTimeSyncRequest();
     }
     
     if (g_config.screen_blink_mode)
@@ -1343,277 +1627,50 @@ void StartTask08(void *argument)
   /* USER CODE BEGIN StartTask08 */
   
   /* ============================================================================
-   * Task_WIFI: SPI3 主机双向通讯任务
+   * Task_WIFI: USART6 串口双向通讯任务
    * 
    * 流程:
-   *   1. 轮询 PB0 (握手信号输入, Active Low)
-   *   2. 检测到 PB0=0 表示 ESP32 就绪
-   *   3. 拉低 CS (PA15), 启动 SPI 全双工交换
-   *   4. 接收数据后校验, 填充 ACK 字段
-   *   5. 拉高 CS 恢复空闲
-   *   6. 周期10ms循环
+   *   1. 初始化UART通信模块
+   *   2. 处理接收超时
+   *   3. 验证接收到的数据包
+   *   4. 定期发送传感器数据
+   *   5. 周期10ms循环
    * ============================================================================ */
   
-  /* SPI 通讯缓冲区 (全局, 避免栈溢出) */
-  static SPI_Packet_t tx_buf;  /* 待发送的帧 */
-  static SPI_Packet_t rx_buf;  /* 接收到的帧 */
+  /* 初始化UART通信模块 */
+  UART_Comm_Init();
   
-  /* 状态变量 */
-  static uint8_t last_ack_status = ACK_NONE;  /* 上一次接收的校验结果 */
-  static uint16_t handshake_fail_count = 0;    /* 握手失败计数 */
-  static uint32_t sensor_update_count = 0;     /* 传感器数据更新计数 */
-  
-  /* 初始化 */
-  {
-    /* 初始化待发送包 (传感器数据) */
-    memset(&tx_buf, 0, sizeof(SPI_Packet_t));
-    tx_buf.head = PROTOCOL_HEAD;
-    tx_buf.type = PKT_TYPE_SENSOR;
-    tx_buf.ack_status = ACK_NONE;
-    tx_buf.tail = PROTOCOL_TAIL;
-    
-    /* 设置传感器数据 */
-    tx_buf.data.sensor.temp = 25;
-    tx_buf.data.sensor.humi = 60;
-    tx_buf.data.sensor.light_val = 1024;
-    tx_buf.data.sensor.sensor_flags = 0;
-    tx_buf.data.sensor.gps_lat = 0.0f;
-    tx_buf.data.sensor.gps_lon = 0.0f;
-    
-    /* 计算校验和 */
-    Protocol_UpdateChecksum(&tx_buf);
-    
-    /* 设置 CS 初始状态为高电平 */
-    HAL_GPIO_WritePin(SPI3_CS_GPIO_Port, SPI3_CS_Pin, GPIO_PIN_SET);
-    
-    /* 调试日志 */
-    char init_msg[100];
-    sprintf(init_msg, "[Task_WIFI] Initialized, waiting for handshake signal on PB0...\r\n");
-    HAL_UART_Transmit(&huart1, (uint8_t*)init_msg, strlen(init_msg), 50);
-    
-    /* 打印初始数据包信息 */
-    char debug_msg[200];
-    sprintf(debug_msg, "[Task_WIFI] 初始数据包: Head=0x%02X, Tail=0x%02X, Type=0x%02X, Checksum=0x%02X\r\n", 
-            tx_buf.head, tx_buf.tail, tx_buf.type, tx_buf.checksum);
-    HAL_UART_Transmit(&huart1, (uint8_t*)debug_msg, strlen(debug_msg), 50);
-  }
+  uint32_t last_sensor_send = 0;
   
   /* 主循环 */
   for(;;)
   {
-    /* ========== 1. 轮询握手信号 (PB0, Active Low) ========== */
-    /* 
-     * ESP32 拉低 GPIO47 (连接到 STM32 PB0) 表示准备好接收/发送数据
-     * 由于使用了 Pull-up, 所以平时 PB0=1 (高电平), 就绪时 PB0=0 (低电平)
-     */
-    if (HAL_GPIO_ReadPin(ESP_READY_GPIO_Port, ESP_READY_Pin) == GPIO_PIN_RESET)
+    /* 1. 处理DMA接收的数据 */
+    UART_Comm_ProcessInterruptData();
+    
+    /* 2. 处理接收超时 */
+    UART_Comm_ProcessRxTimeout();
+    
+    /* 3. 处理YMODEM超时 */
+    UART_Comm_ProcessYmodemTimeout();
+    
+    /* 4. 验证接收到的完整数据包 */
+    const UART_CommState_t* state = UART_Comm_GetState();
+    if (state->rx_state == UART_STATE_VALIDATE)
     {
-      /* PB0 = 0, ESP32 就绪，进行 SPI 交换 */
-      
-      /* ========== 2. 拉低 CS (PA15) 启动传输 ========== */
-      HAL_GPIO_WritePin(SPI3_CS_GPIO_Port, SPI3_CS_Pin, GPIO_PIN_RESET);
-      osDelay(2);  /* 增加延时到2ms，确保ESP32准备就绪 */
-      
-      /* ========== 2.1 打印要发送的数据包内容 ========== */
-      {
-        char tx_debug_msg[200];
-        sprintf(tx_debug_msg, "[DEBUG] 发送数据包: Head=0x%02X, Tail=0x%02X, Type=0x%02X, ACK=%d, Checksum=0x%02X\r\n", 
-                tx_buf.head, tx_buf.tail, tx_buf.type, tx_buf.ack_status, tx_buf.checksum);
-        HAL_UART_Transmit(&huart1, (uint8_t*)tx_debug_msg, strlen(tx_debug_msg), 50);
-        
-        char tx_sensor_msg[150];
-        sprintf(tx_sensor_msg, "[DEBUG] 传感器数据: 温度=%d, 湿度=%d, 光照=%d\r\n", 
-                tx_buf.data.sensor.temp, tx_buf.data.sensor.humi, tx_buf.data.sensor.light_val);
-        HAL_UART_Transmit(&huart1, (uint8_t*)tx_sensor_msg, strlen(tx_sensor_msg), 50);
-        
-        /* 打印原始数据（可选，根据需要启用） */
-        /*
-        char tx_raw_msg[300];
-        sprintf(tx_raw_msg, "[DEBUG] 原始数据: ");
-        for (int i = 0; i < sizeof(SPI_Packet_t); i++) {
-          sprintf(tx_raw_msg + strlen(tx_raw_msg), "%02X ", ((uint8_t*)&tx_buf)[i]);
-        }
-        sprintf(tx_raw_msg + strlen(tx_raw_msg), "\r\n");
-        HAL_UART_Transmit(&huart1, (uint8_t*)tx_raw_msg, strlen(tx_raw_msg), 50);
-        */
-      }
-      
-      /* ========== 3. 全双工 SPI 交换 ========== */
-      /* 
-       * HAL_SPI_TransmitReceive 在单次调用中完成发送和接收
-       * 这对于全双工 SPI 通讯很关键，确保时序正确
-       */
-      HAL_StatusTypeDef spi_status = HAL_SPI_TransmitReceive(
-          &hspi3,                           /* SPI 句柄 */
-          (uint8_t *)&tx_buf,               /* 发送缓冲 */
-          (uint8_t *)&rx_buf,               /* 接收缓冲 */
-          sizeof(SPI_Packet_t),             /* 数据长度 = 32字节 */
-          100                               /* 超时 = 100ms */
-      );
-      
-      /* ========== 4. 拉高 CS 完成传输 ========== */
-      HAL_GPIO_WritePin(SPI3_CS_GPIO_Port, SPI3_CS_Pin, GPIO_PIN_SET);
-      
-      if (spi_status == HAL_OK)
-      {
-        /* ========== 5.1 打印接收到的数据包内容 ========== */
-        {
-          char rx_debug_msg[200];
-          sprintf(rx_debug_msg, "[DEBUG] 接收ESP32数据包: Head=0x%02X, Tail=0x%02X, Type=0x%02X, ACK=%d, Checksum=0x%02X\r\n", 
-                  rx_buf.head, rx_buf.tail, rx_buf.type, rx_buf.ack_status, rx_buf.checksum);
-          HAL_UART_Transmit(&huart1, (uint8_t*)rx_debug_msg, strlen(rx_debug_msg), 50);
-          
-          /* 打印原始数据 */
-          char rx_raw_msg[300];
-          sprintf(rx_raw_msg, "[DEBUG] 原始数据: ");
-          for (int i = 0; i < sizeof(SPI_Packet_t); i++) {
-            sprintf(rx_raw_msg + strlen(rx_raw_msg), "%02X ", ((uint8_t*)&rx_buf)[i]);
-          }
-          sprintf(rx_raw_msg + strlen(rx_raw_msg), "\r\n");
-          HAL_UART_Transmit(&huart1, (uint8_t*)rx_raw_msg, strlen(rx_raw_msg), 50);
-        }
-        
-        /* ========== 5. 接收数据校验 ========== */
-        if (Protocol_ValidatePacket(&rx_buf))
-        {
-          /* 校验成功 */
-          last_ack_status = ACK_SUCCESS;
-          handshake_fail_count = 0;
-          
-          char log_msg[150];
-          sprintf(log_msg, "[Task_WIFI] RX OK: Type=0x%02X, ACK=%d\r\n",
-              rx_buf.type, rx_buf.ack_status);
-          HAL_UART_Transmit(&huart1, (uint8_t*)log_msg, strlen(log_msg), 50);
-        }
-        else
-        {
-          /* 校验失败 */
-          last_ack_status = ACK_FAILURE;
-          handshake_fail_count++;
-          
-          char err_msg[100];
-          sprintf(err_msg, "[Task_WIFI] RX FAILED: checksum mismatch (count=%d)\r\n", handshake_fail_count);
-          HAL_UART_Transmit(&huart1, (uint8_t*)err_msg, strlen(err_msg), 50);
-        }
-      }
-      else
-      {
-        /* SPI 传输超时或错误 */
-        last_ack_status = ACK_FAILURE;
-        handshake_fail_count++;
-        
-        char err_msg[100];
-        sprintf(err_msg, "[Task_WIFI] SPI Timeout/Error (count=%d)\r\n", handshake_fail_count);
-        HAL_UART_Transmit(&huart1, (uint8_t*)err_msg, strlen(err_msg), 50);
-      }
-      
-      /* ========== 6. 准备下一帧 ========== */
-      /* 重置并重新初始化数据包 */
-      memset(&tx_buf, 0, sizeof(SPI_Packet_t));
-      
-      /* 设置基本字段 */
-      tx_buf.head = PROTOCOL_HEAD;
-      tx_buf.type = PKT_TYPE_SENSOR;
-      tx_buf.ack_status = last_ack_status;
-      tx_buf.tail = PROTOCOL_TAIL;
-      
-      /* 更新传感器数据 */
-      sensor_update_count++;
-      
-      // 读取DHT11温湿度传感器数据
-      uint8_t dht_temp = 0, dht_humi = 0;
-      if (HAL_GPIO_ReadPin(DHT11DATA_GPIO_Port, DHT11DATA_Pin) != GPIO_PIN_RESET) {
-        if (DHT11_Read_Data(&dht_temp, &dht_humi) == 0) {
-          // 读取成功，使用实际数据
-          tx_buf.data.sensor.temp = dht_temp;
-          tx_buf.data.sensor.humi = dht_humi;
-        } else {
-          // 读取失败，使用模拟数据
-          tx_buf.data.sensor.temp = 25 + (sensor_update_count % 5);  // 温度 25-29°C
-          tx_buf.data.sensor.humi = 60 - (sensor_update_count % 10);  // 湿度 50-60%
-        }
-      } else {
-        // 传感器未连接，使用模拟数据
-        tx_buf.data.sensor.temp = 25 + (sensor_update_count % 5);
-        tx_buf.data.sensor.humi = 60 - (sensor_update_count % 10);
-      }
-      
-      // 读取LDR光照传感器数据
-      uint16_t ldr_value = 0;
-      if (HAL_GPIO_ReadPin(ldr_GPIO_Port, ldr_Pin) != GPIO_PIN_RESET) {
-        ldr_value = LDR_ReadRaw();
-        tx_buf.data.sensor.light_val = ldr_value;
-      } else {
-        // 传感器未连接，使用模拟数据
-        tx_buf.data.sensor.light_val = 1024 + (sensor_update_count % 512);  // 光照值 1024-1535
-      }
-      
-      // 设置传感器标志位
-      tx_buf.data.sensor.sensor_flags = 0;
-      if (HAL_GPIO_ReadPin(HC_SR501_OUT_GPIO_Port, HC_SR501_OUT_Pin) == GPIO_PIN_SET) {
-        tx_buf.data.sensor.sensor_flags |= 0x01;  // 人体检测
-      }
-      if (HAL_GPIO_ReadPin(HUOER_GPIO_Port, HUOER_Pin) == GPIO_PIN_SET) {
-        tx_buf.data.sensor.sensor_flags |= 0x02;  // 霍尔传感器
-      }
-      
-      // 读取GPS数据
-      extern GPS_Data_t g_gps_data;
-      if (g_gps_data.isValid) {
-        tx_buf.data.sensor.gps_lat = g_gps_data.latitude;
-        tx_buf.data.sensor.gps_lon = g_gps_data.longitude;
-      } else {
-        // GPS无信号，使用模拟数据
-        tx_buf.data.sensor.gps_lat = 39.9042f + (float)(sensor_update_count % 10) / 1000.0f;
-        tx_buf.data.sensor.gps_lon = 116.4074f + (float)(sensor_update_count % 10) / 1000.0f;
-      }
-      
-      /* 重新计算校验和 */
-      Protocol_UpdateChecksum(&tx_buf);
-      
-      /* 打印发送前的数据包信息 */
-      static uint32_t packet_count = 0;
-      packet_count++;
-      if (packet_count % 10 == 0) {
-        char debug_msg[300];
-        sprintf(debug_msg, "[Task_WIFI] 发送数据包 #%lu:\r\n", packet_count);
-        HAL_UART_Transmit(&huart1, (uint8_t*)debug_msg, strlen(debug_msg), 50);
-        
-        sprintf(debug_msg, "  基本信息: Head=0x%02X, Tail=0x%02X, Type=0x%02X, ACK=%d, Checksum=0x%02X\r\n", 
-                tx_buf.head, tx_buf.tail, tx_buf.type, tx_buf.ack_status, tx_buf.checksum);
-        HAL_UART_Transmit(&huart1, (uint8_t*)debug_msg, strlen(debug_msg), 50);
-        
-        sprintf(debug_msg, "  传感器数据: 温度=%d°C, 湿度=%d%%, 光照=%d\r\n", 
-                tx_buf.data.sensor.temp, tx_buf.data.sensor.humi, tx_buf.data.sensor.light_val);
-        HAL_UART_Transmit(&huart1, (uint8_t*)debug_msg, strlen(debug_msg), 50);
-        
-        sprintf(debug_msg, "  传感器标志: 0x%02X, GPS: %.4f, %.4f\r\n", 
-                tx_buf.data.sensor.sensor_flags, tx_buf.data.sensor.gps_lat, tx_buf.data.sensor.gps_lon);
-        HAL_UART_Transmit(&huart1, (uint8_t*)debug_msg, strlen(debug_msg), 50);
-      }
-      
-      /* 重置 ACK 状态用于下一次接收 */
-      last_ack_status = ACK_NONE;
-      
-      /* ========== 7. 错误上报 ========== */
-      if (handshake_fail_count >= 5)
-      {
-        char alert_msg[100];
-        sprintf(alert_msg, "[Task_WIFI] ALERT: Multiple handshake failures (%d)\r\n", handshake_fail_count);
-        HAL_UART_Transmit(&huart1, (uint8_t*)alert_msg, strlen(alert_msg), 50);
-        
-        /* 可选: 重置计数器或采取其他措施 */
-        handshake_fail_count = 0;
-      }
+      UART_Comm_ValidateRxPacket();
     }
     
-    /* ========== 8. 周期延迟 ========== */
-    /* 
-     * 轮询周期 200ms, 降低数据传输频率
-     * 减少ESP32的处理负担
-     * 平衡 CPU 占用和响应速度
-     */
-    osDelay(200);
+    /* 5. 定期发送传感器数据 */
+    if (HAL_GetTick() - last_sensor_send > 1000)  /* 每1秒发送一次 */
+    {
+      last_sensor_send = HAL_GetTick();
+      
+      UART_Comm_SendSensorData();
+    }
+    
+    /* 延迟10ms，降低CPU占用 */
+    osDelay(10);
   }
   
   /* USER CODE END StartTask08 */
@@ -2111,6 +2168,11 @@ static uint8_t Config_LoadFromFile(void)
  */
 static void SyncConfigToFile(void)
 {
+  // 如果OTA传输正在进行，跳过配置写入
+  if (ota_in_progress) {
+    return;
+  }
+  
   FRESULT fres;
   FIL config_file;
   char msg[200];
@@ -2234,7 +2296,7 @@ static void Config_Init(void)
   HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
 }
 
-static void ProcessCommand(char *cmd_buf)
+void ProcessCommand(char *cmd_buf)
 {
   if (cmd_buf == NULL)
   {
@@ -2736,6 +2798,371 @@ static void ProcessCommand(char *cmd_buf)
     Config_SaveToEEPROM();
     sprintf(msg, "[Config] Changes saved to EEPROM\r\n");
     HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  }
+  else if (strcmp(cmd_buf, "OTA") == 0)
+  {
+    // 处理OTA命令
+    char msg[100];
+    sprintf(msg, "OTA command received! Starting OTA update...\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    // 发送OTA请求到ESP32
+    HAL_StatusTypeDef ota_status = UART_Comm_SendOTA_Request();
+    if (ota_status == HAL_OK)
+    {
+      sprintf(msg, "OTA request sent successfully!\r\n");
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      
+      // 设置OTA更新标志位
+      extern volatile uint8_t ota_update_flag;
+      ota_update_flag = 1;
+    }
+    else
+    {
+      sprintf(msg, "Failed to send OTA request!\r\n");
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    }
+  }
+  else if (strcmp(cmd_buf, "top") == 0 || strcmp(cmd_buf, "task") == 0 || strcmp(cmd_buf, "ps") == 0)
+  {
+    // FreeRTOS 系统状态命令 - 显示任务信息和内存使用
+    char msg[256];
+    UBaseType_t num_tasks;
+    TaskStatus_t *task_array;
+    uint32_t total_run_time;
+    UBaseType_t i;
+    
+    // 获取任务数量
+    num_tasks = uxTaskGetNumberOfTasks();
+    
+    // 分配内存
+    task_array = (TaskStatus_t *)pvPortMalloc(num_tasks * sizeof(TaskStatus_t));
+    if (task_array == NULL)
+    {
+      HAL_UART_Transmit(&huart1, (uint8_t*)"Memory alloc failed!\r\n", 24, 100);
+      return;
+    }
+    
+    // 获取所有任务状态
+    num_tasks = uxTaskGetSystemState(task_array, num_tasks, &total_run_time);
+    
+    // 打印标题
+    sprintf(msg, "\r\n========== FreeRTOS System Info ==========\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    sprintf(msg, "Total Tasks: %u\r\n", (unsigned int)num_tasks);
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    // 打印内存信息
+    sprintf(msg, "---------- Heap Info (bytes) ----------\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    sprintf(msg, "Free Heap: %lu\r\n", (unsigned long)xPortGetFreeHeapSize());
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    sprintf(msg, "Min Ever Free: %lu\r\n", (unsigned long)xPortGetMinimumEverFreeHeapSize());
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    sprintf(msg, "Total Heap Size: %lu\r\n", (unsigned long)configTOTAL_HEAP_SIZE);
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    // 打印任务列表
+    sprintf(msg, "------------- Task List ---------------\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    sprintf(msg, "%-12s StkCur StkMin  Prio   CPU%%  State\r\n", "Name");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    sprintf(msg, "------------------------------------------------\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    for (i = 0; i < num_tasks; i++)
+    {
+      UBaseType_t stack_used = task_array[i].usStackHighWaterMark;
+      UBaseType_t stack_min = task_array[i].usStackHighWaterMark;
+      UBaseType_t priority = task_array[i].uxCurrentPriority;
+      uint32_t cpu_percent = 0;
+      
+      if (total_run_time > 0)
+      {
+        cpu_percent = (task_array[i].ulRunTimeCounter * 100) / total_run_time;
+      }
+      
+      // 获取任务状态描述
+      const char *state_str;
+      switch (task_array[i].eCurrentState)
+      {
+        case eRunning:   state_str = "Running"; break;
+        case eReady:     state_str = "Ready"; break;
+        case eBlocked:   state_str = "Blocked"; break;
+        case eSuspended: state_str = "Suspend"; break;
+        case eDeleted:   state_str = "Deleted"; break;
+        default:         state_str = "Unknown"; break;
+      }
+      
+      // 格式化输出
+      if (stack_used >= 1024)
+        sprintf(msg, "%-12s %5lu  %5lu  %5u   %3lu%%  %s\r\n",
+                task_array[i].pcTaskName,
+                (unsigned long)(task_array[i].usStackHighWaterMark * 4),
+                (unsigned long)(stack_min * 4),
+                (unsigned int)priority,
+                cpu_percent,
+                state_str);
+      else
+        sprintf(msg, "%-12s %5lu  %5lu  %5u   %3lu%%  %s\r\n",
+                task_array[i].pcTaskName,
+                (unsigned long)(task_array[i].usStackHighWaterMark * 4),
+                (unsigned long)(stack_min * 4),
+                (unsigned int)priority,
+                cpu_percent,
+                state_str);
+      
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    }
+    
+    sprintf(msg, "========================================\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    sprintf(msg, "Note: StkCur/StkMin = used bytes (stack size in words * 4)\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    // 释放内存
+    vPortFree(task_array);
+  }
+  else if (strcmp(cmd_buf, "ls") == 0 || strcmp(cmd_buf, "dir") == 0)
+  {
+    // 列出文件命令 - 显示文件夹和文件大小
+    if (!fs_initialized)
+    {
+      HAL_UART_Transmit(&huart1, (uint8_t*)"File system not initialized!\r\n", 32, 100);
+      return;
+    }
+    
+    char msg[128];
+    DIR dir;
+    FILINFO fno;
+    FRESULT fres;
+    uint32_t total_size = 0;
+    uint16_t file_count = 0;
+    uint16_t dir_count = 0;
+    
+    // 先列出根目录
+    sprintf(msg, "\r\n=== Flash File System ===\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    // 遍历根目录
+    fres = f_opendir(&dir, "0:/");
+    if (fres == FR_OK)
+    {
+      while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0])
+      {
+        if (fno.fattrib & AM_DIR)
+        {
+          // 是文件夹
+          dir_count++;
+          sprintf(msg, "[DIR]  %s/\r\n", fno.fname);
+          HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+        }
+        else
+        {
+          // 是文件
+          file_count++;
+          total_size += fno.fsize;
+          
+          // 格式化文件大小
+          if (fno.fsize < 1024)
+            sprintf(msg, "       %s (%lu B)\r\n", fno.fname, (unsigned long)fno.fsize);
+          else if (fno.fsize < 1024 * 1024)
+            sprintf(msg, "       %s (%lu.%lu KB)\r\n", fno.fname, (unsigned long)(fno.fsize / 1024), (unsigned long)((fno.fsize % 1024) * 10 / 1024));
+          else
+            sprintf(msg, "       %s (%lu.%lu MB)\r\n", fno.fname, (unsigned long)(fno.fsize / (1024 * 1024)), (unsigned long)((fno.fsize % (1024 * 1024)) * 10 / (1024 * 1024)));
+          
+          HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+        }
+      }
+      f_closedir(&dir);
+    }
+    
+    // 显示统计信息
+    sprintf(msg, "----------------------\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    sprintf(msg, "Total: %u files, %u folders\r\n", file_count, dir_count);
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    if (total_size < 1024)
+      sprintf(msg, "Total size: %lu B\r\n", (unsigned long)total_size);
+    else if (total_size < 1024 * 1024)
+      sprintf(msg, "Total size: %lu.%lu KB\r\n", (unsigned long)(total_size / 1024), (unsigned long)((total_size % 1024) * 10 / 1024));
+    else
+      sprintf(msg, "Total size: %lu.%lu MB\r\n", (unsigned long)(total_size / (1024 * 1024)), (unsigned long)((total_size % (1024 * 1024)) * 10 / (1024 * 1024)));
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    
+    // 列出各子目录
+    fres = f_opendir(&dir, "0:/");
+    if (fres == FR_OK)
+    {
+      while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0])
+      {
+        if (fno.fattrib & AM_DIR)
+        {
+          char sub_dir[64];
+          sprintf(sub_dir, "0:/%s", fno.fname);
+          
+          DIR subdir;
+          uint16_t sub_file_count = 0;
+          uint32_t sub_total_size = 0;
+          
+          fres = f_opendir(&subdir, sub_dir);
+          if (fres == FR_OK)
+          {
+            sprintf(msg, "\n[%s/]\r\n", fno.fname);
+            HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+            
+            while (f_readdir(&subdir, &fno) == FR_OK && fno.fname[0])
+            {
+              if (!(fno.fattrib & AM_DIR))
+              {
+                sub_file_count++;
+                sub_total_size += fno.fsize;
+                
+                if (fno.fsize < 1024)
+                  sprintf(msg, "       %s (%lu B)\r\n", fno.fname, (unsigned long)fno.fsize);
+                else if (fno.fsize < 1024 * 1024)
+                  sprintf(msg, "       %s (%lu.%lu KB)\r\n", fno.fname, (unsigned long)(fno.fsize / 1024), (unsigned long)((fno.fsize % 1024) * 10 / 1024));
+                else
+                  sprintf(msg, "       %s (%lu.%lu MB)\r\n", fno.fname, (unsigned long)(fno.fsize / (1024 * 1024)), (unsigned long)((fno.fsize % (1024 * 1024)) * 10 / (1024 * 1024)));
+                
+                HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+              }
+            }
+            f_closedir(&subdir);
+            
+            sprintf(msg, "  Subtotal: %u files\r\n", sub_file_count);
+            HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+          }
+        }
+      }
+      f_closedir(&dir);
+    }
+    
+    sprintf(msg, "======================\r\n");
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+  }
+  else if (strncmp(cmd_buf, "rm ", 3) == 0)
+  {
+    // 删除文件命令 - 格式: rm <filename>
+    if (!fs_initialized)
+    {
+      HAL_UART_Transmit(&huart1, (uint8_t*)"File system not initialized!\r\n", 32, 100);
+      return;
+    }
+    
+    char filename[64];
+    char msg[128];
+    
+    // 解析文件名
+    if (sscanf(cmd_buf + 3, "%63s", filename) != 1)
+    {
+      HAL_UART_Transmit(&huart1, (uint8_t*)"Usage: rm <filename>\r\n", 24, 100);
+      return;
+    }
+    
+    // 构建完整路径
+    char full_path[80];
+    if (filename[0] == '/')
+      sprintf(full_path, "0:%s", filename);
+    else
+      sprintf(full_path, "0:/%s", filename);
+    
+    // 检查文件是否存在
+    FILINFO fno;
+    FRESULT fres = f_stat(full_path, &fno);
+    
+    if (fres == FR_NO_FILE)
+    {
+      sprintf(msg, "File not found: %s\r\n", filename);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      return;
+    }
+    else if (fres != FR_OK)
+    {
+      sprintf(msg, "Error checking file: %d\r\n", fres);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      return;
+    }
+    
+    // 如果是目录，不允许直接删除
+    if (fno.fattrib & AM_DIR)
+    {
+      sprintf(msg, "Cannot delete directory: %s (use rmdir)\r\n", filename);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      return;
+    }
+    
+    // 删除文件
+    fres = f_unlink(full_path);
+    
+    if (fres == FR_OK)
+    {
+      sprintf(msg, "Deleted: %s (%lu bytes)\r\n", filename, (unsigned long)fno.fsize);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    }
+    else
+    {
+      sprintf(msg, "Delete failed! Error code: %d\r\n", fres);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    }
+  }
+  else if (strncmp(cmd_buf, "rmdir ", 6) == 0)
+  {
+    // 删除目录命令 - 格式: rmdir <dirname>
+    if (!fs_initialized)
+    {
+      HAL_UART_Transmit(&huart1, (uint8_t*)"File system not initialized!\r\n", 32, 100);
+      return;
+    }
+    
+    char dirname[64];
+    char msg[128];
+    
+    // 解析目录名
+    if (sscanf(cmd_buf + 6, "%63s", dirname) != 1)
+    {
+      HAL_UART_Transmit(&huart1, (uint8_t*)"Usage: rmdir <dirname>\r\n", 25, 100);
+      return;
+    }
+    
+    // 构建完整路径
+    char full_path[80];
+    if (dirname[0] == '/')
+      sprintf(full_path, "0:%s", dirname);
+    else
+      sprintf(full_path, "0:/%s", dirname);
+    
+    // 检查目录是否存在
+    DIR dir;
+    FRESULT fres = f_opendir(&dir, full_path);
+    
+    if (fres != FR_OK)
+    {
+      sprintf(msg, "Directory not found: %s\r\n", dirname);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+      return;
+    }
+    f_closedir(&dir);
+    
+    // 删除目录
+    fres = f_unlink(full_path);
+    
+    if (fres == FR_OK)
+    {
+      sprintf(msg, "Deleted directory: %s\r\n", dirname);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    }
+    else
+    {
+      sprintf(msg, "Delete failed! Error code: %d\r\n", fres);
+      HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 100);
+    }
   }
   else
   {

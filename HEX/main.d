@@ -73,3 +73,7 @@
 ..\hex\main.o: D:\keil\ARM\ARMCC\Bin\..\include\string.h
 ..\hex\main.o: ../Inc/gpio.h
 ..\hex\main.o: ../Inc/atgm336h.h
+..\hex\main.o: ../Inc/uart_comm.h
+..\hex\main.o: ../Inc/protocol.h
+..\hex\main.o: D:\keil\ARM\ARMCC\Bin\..\include\stdbool.h
+..\hex\main.o: ../Inc/w25qxx.h

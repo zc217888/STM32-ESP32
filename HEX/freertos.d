@@ -56,6 +56,7 @@
 ..\hex\freertos.o: D:\keil\ARM\ARMCC\Bin\..\include\string.h
 ..\hex\freertos.o: D:\keil\ARM\ARMCC\Bin\..\include\stdlib.h
 ..\hex\freertos.o: D:\keil\ARM\ARMCC\Bin\..\include\ctype.h
+..\hex\freertos.o: D:\keil\ARM\ARMCC\Bin\..\include\stdbool.h
 ..\hex\freertos.o: ../Inc/gpio.h
 ..\hex\freertos.o: ../Inc/usart.h
 ..\hex\freertos.o: ../Inc/dht11.h
@@ -71,7 +72,10 @@
 ..\hex\freertos.o: ../Middlewares/Third_Party/FatFs/src/ff_gen_drv.h
 ..\hex\freertos.o: ../Middlewares/Third_Party/FatFs/src/diskio.h
 ..\hex\freertos.o: ../Inc/user_diskio.h
+..\hex\freertos.o: ../Inc/uart_comm.h
+..\hex\freertos.o: ../Inc/protocol.h
 ..\hex\freertos.o: ../Inc/rtc.h
 ..\hex\freertos.o: ../Inc/spi.h
 ..\hex\freertos.o: ../Inc/24cxx.h
-..\hex\freertos.o: ../Inc/protocol.h
+..\hex\freertos.o: ../Inc/delay.h
+..\hex\freertos.o: ../Inc/sys.h

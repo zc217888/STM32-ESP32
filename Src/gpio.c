@@ -112,17 +112,6 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /* NEW: ESP32 SPI3 握手信号配置
-   * - SPI3_CS_Pin (PA15): 已在上面配置，推挽输出，Pull-up，初始高电平
-   * - ESP_READY_Pin (PB0): 已在上面配置，输入，Pull-up
-   * 
-   * 握手流程 (Active Low):
-   *   - 空闲: PA15=1, PB0=1
-   *   - ESP32拉低GPIO47(对应PB0)时: PB0变为0
-   *   - STM32检测到PB0=0后: 拉低PA15(CS), 启动SPI交换
-   *   - 传输完成后: 拉高PA15, ESP32恢复GPIO47
-   */
-
   /*Configure GPIO pin : DHT11DATA_Pin */
   GPIO_InitStruct.Pin = DHT11DATA_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
